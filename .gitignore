@@ -180,3 +180,6 @@ dist
 /blob-report/
 /playwright/.cache/
 /playwright/.auth/
+
+fixtures/
+output/
