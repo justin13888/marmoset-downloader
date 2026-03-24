@@ -1,12 +1,13 @@
-import { ensureAuth } from '../auth.js';
+import { ensureAuth, createSessionContext } from '../auth.js';
 import {
   discoverTermInstances,
-  authenticateInstance,
+  discoverInstanceAccounts,
+  authenticateAsAccount,
   discoverCourses,
   discoverProjects,
 } from '../scraper.js';
 import { progress } from '../progress.js';
-import type { TermInstance, Course } from '../types.js';
+import type { Course } from '../types.js';
 
 export async function runList(args: string[]): Promise<void> {
   progress.section('Discovering Term Instances, Courses & Projects');
@@ -34,30 +35,41 @@ export async function runList(args: string[]): Promise<void> {
       console.log(`  [${ti + 1}/${filtered.length}] ${instance.name}`);
 
       try {
-        await authenticateInstance(context, instance);
-        const courses = await discoverCourses(context, instance.url);
+        const accounts = await discoverInstanceAccounts(context, instance);
 
-        if (courses.length === 0) {
-          console.log('    (no courses)\n');
-          continue;
-        }
+        for (const account of accounts) {
+          console.log(`    Account: ${account.displayName} (${account.dirName})`);
 
-        for (const course of courses) {
-          printCourse(course);
+          const subCtx = await createSessionContext();
           try {
-            const projects = await discoverProjects(context, course);
-            if (projects.length === 0) {
-              console.log('      (no projects)\n');
+            await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
+            const courses = await discoverCourses(subCtx, instance.url);
+
+            if (courses.length === 0) {
+              console.log('      (no courses)\n');
               continue;
             }
-            for (const proj of projects) {
-              const due = proj.dueDate ? `  due: ${proj.dueDate}` : '';
-              const tests = proj.testSummary ? `  [${proj.testSummary}]` : '';
-              console.log(`      • ${proj.name}${due}${tests}`);
+
+            for (const course of courses) {
+              printCourse(course);
+              try {
+                const projects = await discoverProjects(subCtx, course);
+                if (projects.length === 0) {
+                  console.log('        (no projects)\n');
+                  continue;
+                }
+                for (const proj of projects) {
+                  const due = proj.dueDate ? `  due: ${proj.dueDate}` : '';
+                  const tests = proj.testSummary ? `  [${proj.testSummary}]` : '';
+                  console.log(`        • ${proj.name}${due}${tests}`);
+                }
+                console.log('');
+              } catch (err) {
+                progress.warn(`        Could not load projects: ${(err as Error).message}`);
+              }
             }
-            console.log('');
-          } catch (err) {
-            progress.warn(`      Could not load projects: ${(err as Error).message}`);
+          } finally {
+            await subCtx.close();
           }
         }
       } catch (err) {
@@ -71,7 +83,7 @@ export async function runList(args: string[]): Promise<void> {
 
 function printCourse(course: Course): void {
   const term = course.term ? ` (${course.term})` : '';
-  console.log(`    ${course.name}${term}`);
+  console.log(`      ${course.name}${term}`);
 }
 
 function getFlag(args: string[], flag: string): string | null {

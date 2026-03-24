@@ -1,8 +1,9 @@
 import { checkbox, select } from '@inquirer/prompts';
-import { ensureAuth } from '../auth.js';
+import { ensureAuth, createSessionContext } from '../auth.js';
 import {
   discoverTermInstances,
-  authenticateInstance,
+  discoverInstanceAccounts,
+  authenticateAsAccount,
   discoverCourses,
   discoverProjects,
 } from '../scraper.js';
@@ -54,10 +55,18 @@ export async function runInteractive(): Promise<void> {
       const instance = selectedInstances[i];
       progress.counter(i + 1, selectedInstances.length, instance.name);
 
-      await authenticateInstance(context, instance);
-      const courses = await discoverCourses(context, instance.url);
-      for (const course of courses) {
-        allCourses.push({ instance, course });
+      const accounts = await discoverInstanceAccounts(context, instance);
+      for (const account of accounts) {
+        const subCtx = await createSessionContext();
+        try {
+          await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
+          const courses = await discoverCourses(subCtx, instance.url);
+          for (const course of courses) {
+            allCourses.push({ instance, course: { ...course, accountDir: account.dirName } });
+          }
+        } finally {
+          await subCtx.close();
+        }
       }
     }
 
@@ -72,7 +81,7 @@ export async function runInteractive(): Promise<void> {
     const selectedCoursePairs = await checkbox<{ instance: TermInstance; course: Course }>({
       message: 'Which courses do you want to explore?',
       choices: allCourses.map(({ instance, course }) => ({
-        name: `${course.name}${course.term ? '  (' + course.term + ')' : ''}  [${instance.name}]`,
+        name: `[${course.accountDir}] ${course.name}${course.term ? '  (' + course.term + ')' : ''}  [${instance.name}]`,
         value: { instance, course },
         checked: true,
       })),
@@ -137,8 +146,9 @@ export async function runInteractive(): Promise<void> {
     // Group selected pairs by course for cleaner progress output
     const byCourse = new Map<string, { course: Course; projects: Project[] }>();
     for (const { course, project } of selectedProjectPairs) {
-      if (!byCourse.has(course.id)) byCourse.set(course.id, { course, projects: [] });
-      byCourse.get(course.id)!.projects.push(project);
+      const key = `${course.accountDir}:${course.id}`;
+      if (!byCourse.has(key)) byCourse.set(key, { course, projects: [] });
+      byCourse.get(key)!.projects.push(project);
     }
 
     const exportData: Array<{

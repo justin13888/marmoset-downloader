@@ -1,7 +1,8 @@
-import { ensureAuth } from '../auth.js';
+import { ensureAuth, createSessionContext } from '../auth.js';
 import {
   discoverTermInstances,
-  authenticateInstance,
+  discoverInstanceAccounts,
+  authenticateAsAccount,
   discoverCourses,
   discoverProjects,
 } from '../scraper.js';
@@ -55,44 +56,57 @@ export async function runDownload(args: string[]): Promise<void> {
       const instance = filteredInstances[ti];
       progress.section(`Instance ${ti + 1}/${filteredInstances.length}: ${instance.name}`);
 
-      await authenticateInstance(context, instance);
-      let courses = await discoverCourses(context, instance.url);
+      const accounts = await discoverInstanceAccounts(context, instance);
+      progress.info(`${accounts.length} account(s) found`);
 
-      if (parsed.courses && parsed.courses.length > 0) {
-        courses = courses.filter(c =>
-          parsed.courses!.some(name => c.name.toLowerCase().includes(name.toLowerCase())),
-        );
-      }
+      for (const account of accounts) {
+        progress.step(`Account: ${account.displayName} (${account.dirName})`);
 
-      if (courses.length === 0) {
-        progress.info('No matching courses in this instance.');
-        continue;
-      }
+        const subCtx = await createSessionContext();
+        try {
+          await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
+          let courses = await discoverCourses(subCtx, instance.url);
+          courses = courses.map(c => ({ ...c, accountDir: account.dirName }));
 
-      for (let ci = 0; ci < courses.length; ci++) {
-        const course = courses[ci];
-        progress.section(`Course ${ci + 1}/${courses.length}: ${course.name} (${course.term})`);
-
-        const projects = await discoverProjects(context, course);
-        progress.info(`${projects.length} project(s)`);
-
-        const courseData: { project: Project; submissions: Submission[] }[] = [];
-
-        for (let pi = 0; pi < projects.length; pi++) {
-          const project = projects[pi];
-          progress.step(`[${pi + 1}/${projects.length}] ${project.name}`);
-
-          try {
-            const submissions = await downloadProject(context, course, project, opts);
-            courseData.push({ project, submissions });
-            totalProjects++;
-            totalSubmissions += submissions.length;
-          } catch (err) {
-            progress.error(`Failed to download ${project.name}: ${(err as Error).message}`);
+          if (parsed.courses && parsed.courses.length > 0) {
+            courses = courses.filter(c =>
+              parsed.courses!.some(name => c.name.toLowerCase().includes(name.toLowerCase())),
+            );
           }
-        }
 
-        exportData.push({ course, projects: courseData });
+          if (courses.length === 0) {
+            progress.info('No matching courses for this account.');
+            continue;
+          }
+
+          for (let ci = 0; ci < courses.length; ci++) {
+            const course = courses[ci];
+            progress.section(`Course ${ci + 1}/${courses.length}: ${course.name} (${course.term})`);
+
+            const projects = await discoverProjects(subCtx, course);
+            progress.info(`${projects.length} project(s)`);
+
+            const courseData: { project: Project; submissions: Submission[] }[] = [];
+
+            for (let pi = 0; pi < projects.length; pi++) {
+              const project = projects[pi];
+              progress.step(`[${pi + 1}/${projects.length}] ${project.name}`);
+
+              try {
+                const submissions = await downloadProject(subCtx, course, project, opts);
+                courseData.push({ project, submissions });
+                totalProjects++;
+                totalSubmissions += submissions.length;
+              } catch (err) {
+                progress.error(`Failed to download ${project.name}: ${(err as Error).message}`);
+              }
+            }
+
+            exportData.push({ course, projects: courseData });
+          }
+        } finally {
+          await subCtx.close();
+        }
       }
     }
 

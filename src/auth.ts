@@ -18,6 +18,11 @@ export async function closeBrowser(): Promise<void> {
   }
 }
 
+export async function createSessionContext(): Promise<BrowserContext> {
+  if (!_browser) throw new Error('No browser available. Call ensureAuth() first.');
+  return _browser.newContext({ storageState: AUTH_FILE });
+}
+
 export async function ensureAuth(): Promise<BrowserContext> {
   mkdirSync(AUTH_DIR, { recursive: true });
 

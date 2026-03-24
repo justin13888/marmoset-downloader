@@ -3,11 +3,17 @@ export interface TermInstance {
   url: string;   // e.g. "https://marmoset.student.cs.uwaterloo.ca/marmoset-w23-f23/"
 }
 
+export interface InstanceAccount {
+  dirName: string;     // e.g. "j24chung", "-j24chung-as2xu-p4liu-"
+  displayName: string; // e.g. "Justin Chung", "j24chung family"
+}
+
 export interface Course {
   id: string;
   name: string;
   term: string;
   url: string;
+  accountDir: string;  // from InstanceAccount.dirName
 }
 
 export interface Project {

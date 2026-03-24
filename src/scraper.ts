@@ -12,7 +12,7 @@
  *   Course page (/marmoset-w23-f23/view/course.jsp?coursePK=N) → project table
  */
 import type { BrowserContext, Page } from 'playwright';
-import type { Course, Project, Submission, TestResult, TermInstance } from './types.js';
+import type { Course, InstanceAccount, Project, Submission, TestResult, TermInstance } from './types.js';
 import { throttledDelay, withRetry } from './throttle.js';
 import { MARMOSET_BASE } from './auth.js';
 
@@ -23,9 +23,10 @@ const SEL = {
   termInstanceLink: 'a[href*="marmoset-"]',
   termInstanceName: 'b',
 
-  // Term login page: PerformLogin form (first row = user's own account)
+  // Term login page: each row with a PerformLogin form = one account
   loginForm: 'form[name="PerformLogin"]',
   loginSubmit: 'input[type="submit"]',
+  loginRow: 'table tr.r0, table tr.r1',
 
   // Course list (view/index.jsp): <ul><li><a href="...course.jsp?coursePK=N">
   courseListItem: 'ul li a[href*="course.jsp"]',
@@ -75,19 +76,63 @@ async function parseTermInstances(page: Page): Promise<TermInstance[]> {
   return instances;
 }
 
-// ── Per-instance authentication ───────────────────────────────────────────────
+// ── Per-instance account discovery & authentication ───────────────────────────
 
-export async function authenticateInstance(
+async function parseInstanceAccounts(page: Page): Promise<InstanceAccount[]> {
+  const rows = page.locator(SEL.loginRow);
+  const count = await rows.count();
+  const accounts: InstanceAccount[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const row = rows.nth(i);
+    if ((await row.locator(SEL.loginForm).count()) === 0) continue;
+
+    const cells = row.locator('td.description');
+    const displayName = ((await cells.nth(0).textContent()) ?? '').trim();
+    const dirName = ((await cells.nth(1).textContent()) ?? '').trim();
+    if (!dirName) continue;
+
+    accounts.push({ dirName, displayName: displayName || dirName });
+  }
+
+  return accounts;
+}
+
+export async function discoverInstanceAccounts(
   context: BrowserContext,
   instance: TermInstance,
+): Promise<InstanceAccount[]> {
+  const page = await context.newPage();
+  try {
+    return await withRetry(async () => {
+      await throttledDelay(1500, 500);
+      await page.goto(instance.url, { waitUntil: 'networkidle', timeout: 20_000 });
+      const form = page.locator(SEL.loginForm).first();
+      if ((await form.count()) === 0) {
+        // Already authenticated — no login page shown
+        return [{ dirName: 'default', displayName: 'default' }];
+      }
+      const accounts = await parseInstanceAccounts(page);
+      return accounts.length > 0 ? accounts : [{ dirName: 'default', displayName: 'default' }];
+    });
+  } finally {
+    await page.close();
+  }
+}
+
+export async function authenticateAsAccount(
+  context: BrowserContext,
+  instance: TermInstance,
+  accountIndex: number,
 ): Promise<void> {
   const page = await context.newPage();
   try {
     await withRetry(async () => {
       await throttledDelay(1500, 500);
       await page.goto(instance.url, { waitUntil: 'networkidle', timeout: 20_000 });
-      const form = page.locator(SEL.loginForm).first();
-      if ((await form.count()) === 0) return; // already authenticated
+      const forms = page.locator(SEL.loginForm);
+      if ((await forms.count()) === 0) return; // already authenticated
+      const form = forms.nth(accountIndex);
       const submitBtn = form.locator(SEL.loginSubmit).first();
       await submitBtn.click();
       await page.waitForLoadState('networkidle', { timeout: 15_000 });
@@ -137,7 +182,7 @@ async function parseCourseList(page: Page): Promise<Course[]> {
     const name = match ? match[1] : rawText.replace(/:$/, '').trim();
     const term = match ? match[2] : '';
 
-    courses.push({ id, name, term, url });
+    courses.push({ id, name, term, url, accountDir: '' });
   }
 
   return courses;

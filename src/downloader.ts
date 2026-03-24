@@ -42,6 +42,7 @@ export function projectOutputDir(
 ): string {
   return path.join(
     outputDir,
+    sanitizePath(course.accountDir || 'default'),
     sanitizePath(course.term || 'unknown-term'),
     sanitizePath(course.name),
     sanitizePath(project.name),

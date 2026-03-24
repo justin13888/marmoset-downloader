@@ -39,7 +39,7 @@ export function exportTestResultsCsv(outputDir: string, data: ExportData): strin
   mkdirSync(outputDir, { recursive: true });
 
   const rows: string[][] = [
-    ['Term', 'Course', 'Project', 'Submission ID', 'Timestamp', 'Status', 'Score',
+    ['Account Dir', 'Term', 'Course', 'Project', 'Submission ID', 'Timestamp', 'Status', 'Score',
      'Test Name', 'Test Type', 'Passed', 'Points', 'Outcome'],
   ];
 
@@ -48,14 +48,14 @@ export function exportTestResultsCsv(outputDir: string, data: ExportData): strin
       for (const sub of submissions) {
         if (sub.testResults.length === 0) {
           rows.push([
-            course.term, course.name, project.name,
+            course.accountDir ?? '', course.term, course.name, project.name,
             sub.id, sub.timestamp, sub.status, sub.score ?? '',
             '', '', '', '', '',
           ]);
         } else {
           for (const test of sub.testResults) {
             rows.push([
-              course.term, course.name, project.name,
+              course.accountDir ?? '', course.term, course.name, project.name,
               sub.id, sub.timestamp, sub.status, sub.score ?? '',
               test.name, test.type, test.passed ? 'true' : 'false',
               test.points != null ? String(test.points) : '',
@@ -76,7 +76,7 @@ export function exportSubmissionsCsv(outputDir: string, data: ExportData): strin
   mkdirSync(outputDir, { recursive: true });
 
   const rows: string[][] = [
-    ['Term', 'Course', 'Project', 'Submission ID', 'Timestamp', 'Status', 'Score',
+    ['Account Dir', 'Term', 'Course', 'Project', 'Submission ID', 'Timestamp', 'Status', 'Score',
      'Public Tests Passed', 'Release Tests Passed', 'Secret Tests Passed'],
   ];
 
@@ -88,7 +88,7 @@ export function exportSubmissionsCsv(outputDir: string, data: ExportData): strin
         const secretPassed = sub.testResults.filter(t => t.type === 'secret' && t.passed).length;
 
         rows.push([
-          course.term, course.name, project.name,
+          course.accountDir ?? '', course.term, course.name, project.name,
           sub.id, sub.timestamp, sub.status, sub.score ?? '',
           String(publicPassed), String(releasePassed), String(secretPassed),
         ]);
