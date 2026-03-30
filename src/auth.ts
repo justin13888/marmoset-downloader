@@ -4,7 +4,7 @@ import path from 'path';
 import { progress } from './progress.js';
 
 export const MARMOSET_BASE = 'https://marmoset.student.cs.uwaterloo.ca';
-const CAS_HOST = 'cas.uwaterloo.ca';
+const MARMOSET_HOST = 'marmoset.student.cs.uwaterloo.ca';
 
 const AUTH_DIR = path.join(process.cwd(), 'playwright', '.auth');
 export const AUTH_FILE = path.join(AUTH_DIR, 'session.json');
@@ -30,17 +30,10 @@ export async function ensureAuth(): Promise<BrowserContext> {
     progress.step('Found saved session, checking validity...');
     _browser = await chromium.launch({ headless: true });
     const context = await _browser.newContext({ storageState: AUTH_FILE });
-    const page = await context.newPage();
-    try {
-      await page.goto(MARMOSET_BASE, { waitUntil: 'domcontentloaded', timeout: 15_000 });
-      const isCAS = page.url().includes(CAS_HOST);
-      await page.close();
-      if (!isCAS) {
-        progress.success('Session is valid.');
-        return context;
-      }
-    } catch (err) {
-      await page.close();
+    const valid = await isSessionValid(context);
+    if (valid) {
+      progress.success('Session is valid.');
+      return context;
     }
     await context.close();
     await _browser.close();
@@ -51,8 +44,30 @@ export async function ensureAuth(): Promise<BrowserContext> {
   return doLogin();
 }
 
+async function isSessionValid(context: BrowserContext): Promise<boolean> {
+  const page = await context.newPage();
+  try {
+    // Use 'commit' so we inspect the raw HTTP response before any JS runs
+    const response = await page.goto(MARMOSET_BASE, { waitUntil: 'commit', timeout: 15_000 });
+    if (!response) return false;
+
+    // Server-side redirect (302) to SSO → URL is no longer Marmoset
+    if (!response.url().includes(MARMOSET_HOST)) return false;
+
+    // SAML POST binding: Marmoset returns 200 with an auto-submit form to ADFS
+    const body = await response.text().catch(() => '');
+    if (body.includes('SAMLRequest')) return false;
+
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await page.close();
+  }
+}
+
 export async function doLogin(): Promise<BrowserContext> {
-  progress.section('CAS Login');
+  progress.section('UWaterloo Login');
   console.log('  Opening a browser window. Please log in with your WatIAM credentials.');
   console.log('  Once you see the Marmoset course list, come back here and press Enter.\n');
 
@@ -63,12 +78,12 @@ export async function doLogin(): Promise<BrowserContext> {
 
   await waitForEnter('  Press Enter after you have logged in successfully: ');
 
-  // Verify we're actually on Marmoset, not still on CAS
+  // Verify we're actually on Marmoset, not still on SSO login
   const currentUrl = page.url();
-  if (currentUrl.includes(CAS_HOST)) {
+  if (!currentUrl.includes(MARMOSET_HOST)) {
     await context.close();
     await browser.close();
-    throw new Error('Login did not complete — still on CAS login page. Please try again.');
+    throw new Error('Login did not complete — still on login page. Please try again.');
   }
 
   await context.storageState({ path: AUTH_FILE });

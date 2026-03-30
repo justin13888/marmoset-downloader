@@ -182,4 +182,4 @@ dist
 /playwright/.auth/
 
 fixtures/
-output/
+output*/

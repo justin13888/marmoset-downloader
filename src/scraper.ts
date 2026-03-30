@@ -6,7 +6,7 @@
  * they are centralized below in the SEL constant for easy adjustment.
  *
  * Page hierarchy:
- *   Root (/) → lists term instances in <p> tags
+ *   Root (/) → lists term instances as <a> links with "marmoset-" in href
  *   Term login (/marmoset-w23-f23/) → PerformLogin form per user
  *   Course list (/marmoset-w23-f23/view/index.jsp) → <ul><li> of courses
  *   Course page (/marmoset-w23-f23/view/course.jsp?coursePK=N) → project table
@@ -15,11 +15,11 @@ import type { BrowserContext, Page } from 'playwright';
 import type { Course, InstanceAccount, Project, Submission, TestResult, TermInstance } from './types.js';
 import { throttledDelay, withRetry } from './throttle.js';
 import { MARMOSET_BASE } from './auth.js';
+import { progress } from './progress.js';
 
 // ── Selector constants ───────────────────────────────────────────────────────
 const SEL = {
-  // Root page: each term instance is in a <p> containing a <b> name and <a> link
-  termInstanceParagraph: 'p:has(a[href*="marmoset-"])',
+  // Root page: each term instance has a link with "marmoset-" in the href
   termInstanceLink: 'a[href*="marmoset-"]',
   termInstanceName: 'b',
 
@@ -47,7 +47,18 @@ export async function discoverTermInstances(context: BrowserContext): Promise<Te
     return await withRetry(async () => {
       await throttledDelay(1500, 500);
       await page.goto(MARMOSET_BASE, { waitUntil: 'networkidle', timeout: 20_000 });
-      return parseTermInstances(page);
+      const instances = await parseTermInstances(page);
+
+      if (instances.length === 0) {
+        const currentUrl = page.url();
+        const bodySnippet = await page.locator('body').first().innerHTML()
+          .then(html => html.substring(0, 500))
+          .catch(() => '(could not read body)');
+        progress.warn(`Page URL: ${currentUrl}`);
+        progress.info(`Body preview: ${bodySnippet}`);
+      }
+
+      return instances;
     });
   } finally {
     await page.close();
@@ -55,22 +66,41 @@ export async function discoverTermInstances(context: BrowserContext): Promise<Te
 }
 
 async function parseTermInstances(page: Page): Promise<TermInstance[]> {
-  const paragraphs = page.locator(SEL.termInstanceParagraph);
-  const count = await paragraphs.count();
+  // Find all links whose href contains "marmoset-" (the term instance URL pattern).
+  // We search for <a> directly rather than via p:has(a[...]) because the malformed
+  // HTML on the root page (<p><table>...</table>) causes browser DOM error recovery
+  // to reparent elements outside their <p> wrappers, breaking the :has() selector.
+  const links = page.locator(SEL.termInstanceLink);
+  const count = await links.count();
   const instances: TermInstance[] = [];
+  const seenUrls = new Set<string>();
 
   for (let i = 0; i < count; i++) {
-    const p = paragraphs.nth(i);
-    const linkEl = p.locator(SEL.termInstanceLink).first();
-    if ((await linkEl.count()) === 0) continue;
+    const linkEl = links.nth(i);
+    const rawHref = (await linkEl.getAttribute('href')) ?? '';
+    if (!rawHref) continue;
 
-    const nameEl = p.locator(SEL.termInstanceName).first();
-    const name = ((await nameEl.textContent()) ?? '').trim();
-    const url = (await linkEl.getAttribute('href')) ?? '';
-    if (!url) continue;
+    const url = resolveUrl(rawHref);
+    const normalizedUrl = url.endsWith('/') ? url : url + '/';
+    if (seenUrls.has(normalizedUrl)) continue;
+    seenUrls.add(normalizedUrl);
 
-    // Ensure the URL ends with /
-    instances.push({ name, url: url.endsWith('/') ? url : url + '/' });
+    // Try to find a <b> sibling in the parent container for the display name
+    let name = '';
+    try {
+      const parent = linkEl.locator('..');
+      const boldEl = parent.locator(SEL.termInstanceName).first();
+      if ((await boldEl.count()) > 0) {
+        name = ((await boldEl.textContent()) ?? '').trim();
+      }
+    } catch { /* parent walk failed — fall through to URL-based name */ }
+
+    if (!name) {
+      const match = rawHref.match(/marmoset-([\w-]+)/i);
+      name = match ? match[1].toUpperCase() : rawHref;
+    }
+
+    instances.push({ name, url: normalizedUrl });
   }
 
   return instances;
