@@ -9,19 +9,17 @@
     "bun": "1.4.3"
   },
   "scripts": {
-    "start": "bun run index.ts",
+    "start": "bun archive.ts",
+    "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "test": "bun test archive.test.ts",
     "browser": "playwright install chromium"
   },
   "dependencies": {
-    "@inquirer/prompts": "10.0.2",
     "cheerio": "1.2.0",
     "playwright": "1.66.1",
     "yauzl": "3.4.0"
   },
   "devDependencies": {
-    "@playwright/test": "1.66.1",
     "@types/bun": "1.5.0",
     "@types/yauzl": "3.4.0",
     "typescript": "7.1.2"
