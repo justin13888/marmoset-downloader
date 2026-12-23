@@ -1,28 +1,28 @@
 {
   "name": "marmoset-downloader",
-  "version": "1.0.0",
-  "description": "Download Marmoset submissions and test results interactively",
-  "module": "index.ts",
+  "version": "2.0.0",
+  "description": "Archives every Marmoset submission and test result into one reproducible pack",
+  "private": true,
   "type": "module",
+  "packageManager": "bun@1.4.3",
+  "engines": {
+    "bun": "1.4.3"
+  },
   "scripts": {
     "start": "bun run index.ts",
-    "login": "bun run index.ts login",
-    "list": "bun run index.ts list",
-    "download": "bun run index.ts download",
-    "playwright:install": "bunx playwright install chromium"
+    "typecheck": "tsc --noEmit",
+    "browser": "playwright install chromium"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "dependencies": {
-    "@inquirer/prompts": "^7.5.1",
-    "playwright": "^1.56.1"
+    "@inquirer/prompts": "10.0.2",
+    "cheerio": "1.2.0",
+    "playwright": "1.66.1",
+    "yauzl": "3.4.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.56.1",
-    "@types/bun": "latest"
-  },
-  "peerDependencies": {
-    "typescript": "^5.0.0"
+    "@playwright/test": "1.66.1",
+    "@types/bun": "1.5.0",
+    "@types/yauzl": "3.4.0",
+    "typescript": "7.1.2"
   }
 }
