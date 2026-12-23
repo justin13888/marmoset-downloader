@@ -11,6 +11,7 @@
   "scripts": {
     "start": "bun run index.ts",
     "typecheck": "tsc --noEmit",
+    "test": "bun test archive.test.ts",
     "browser": "playwright install chromium"
   },
   "dependencies": {
