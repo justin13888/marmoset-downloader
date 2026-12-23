@@ -2,17 +2,24 @@
 /**
  * Archives every Marmoset submission and test result you can access.
  *
+ *   bun archive.ts           log in, scrape, verify and pack (needs a clean, pushed commit)
+ *   bun archive.ts --draft   log in, scrape and verify only (works on a dirty tree)
+ *
  * Any surprise (unknown column, failed download, wrong count) stops the run.
+ * Running the same command again continues where it stopped.
  */
+import { execFileSync } from 'node:child_process';
 import {
-  chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  renameSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { buffer } from 'node:stream/consumers';
-import { crc32 } from 'node:zlib';
+import { constants, crc32, zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import * as cheerio from 'cheerio';
 import { chromium, type APIResponse, type Browser, type BrowserContext } from 'playwright';
 import * as yauzl from 'yauzl';
+import pkg from './package.json';
 
 // Zip entries carry local times; Marmoset runs in Waterloo.
 process.env.TZ = 'America/Toronto';
@@ -21,6 +28,7 @@ const BASE_URL = 'https://marmoset.student.cs.uwaterloo.ca/';
 const ROOT = import.meta.dir;
 const STATE_DIR = path.join(ROOT, '.marmoset');
 const SESSION_FILE = path.join(STATE_DIR, 'session.json');
+const DIST_DIR = path.join(ROOT, 'dist');
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -634,4 +642,119 @@ function submissionsCsv(records: ReturnType<typeof verifyTree>): string {
       passed(r, 'public'), passed(r, 'release'), passed(r, 'secret'), r.instance, r.submissionPk, at,
     ]),
   ]);
+}
+
+// ── Pinning and packing ──────────────────────────────────────────────────────
+
+const git = (repo: string, ...args: string[]) =>
+  execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
+
+/** Returns HEAD, or throws unless the tree is clean and HEAD is what origin/main points to. */
+export function pinnedCommit(repo: string): string {
+  if (git(repo, 'status', '--porcelain') !== '') fail('The working tree has uncommitted changes. Commit them first.');
+  git(repo, 'fetch', '--quiet', 'origin', 'main');
+  const head = git(repo, 'rev-parse', 'HEAD');
+  if (head !== git(repo, 'rev-parse', 'FETCH_HEAD')) fail('HEAD is not the pushed tip of origin/main. Push it first.');
+  return head;
+}
+
+/** Versions actually in use, checked against the pins in package.json. */
+function toolVersions(): Record<string, string> {
+  const versions: Record<string, string> = { bun: Bun.version };
+  if (Bun.version !== pkg.engines.bun) fail(`Needs Bun ${pkg.engines.bun}, but this is ${Bun.version}`);
+  for (const [name, wanted] of Object.entries(pkg.dependencies)) {
+    const installed = JSON.parse(readFileSync(path.join(ROOT, 'node_modules', name, 'package.json'), 'utf8')).version;
+    if (installed !== wanted) fail(`${name} is ${installed}, expected ${wanted}. Run: bun install --frozen-lockfile`);
+    versions[name] = installed;
+  }
+  return versions;
+}
+
+const TAR_LIMIT = { maxBuffer: 4 * 1024 ** 3 };
+
+/** A tar whose bytes depend only on names, contents, times and permissions. */
+const tarOf = (parent: string, name: string) => execFileSync('tar', [
+  '--create', '--file=-', '--format=posix', '--pax-option=delete=atime,delete=ctime', '--sort=name',
+  '--owner=0', '--group=0', '--numeric-owner', `--directory=${parent}`, name,
+], TAR_LIMIT);
+
+/** Packs `folder` into a .tar.zst and proves that extracting it restores the same tree. */
+export function pack(folder: string, output: string): void {
+  const [parent, name] = [path.dirname(folder), path.basename(folder)];
+  const tar = tarOf(parent, name);
+  const partial = `${output}.partial`;
+  mkdirSync(path.dirname(output), { recursive: true });
+  writeFileSync(partial, zstdCompressSync(tar, {
+    params: { [constants.ZSTD_c_compressionLevel]: 22, [constants.ZSTD_c_checksumFlag]: 1 },
+  }));
+  const restored = mkdtempSync(path.join(parent, 'restored-'));
+  try {
+    const input = zstdDecompressSync(readFileSync(partial));
+    execFileSync('tar', ['--extract', '--preserve-permissions', '--file=-', `--directory=${restored}`], { input });
+    if (!tarOf(restored, name).equals(tar)) fail('The pack does not restore to the scraped files');
+  } finally {
+    rmSync(restored, { recursive: true });
+  }
+  renameSync(partial, output);
+}
+
+// ── Main ─────────────────────────────────────────────────────────────────────
+
+async function main(args: string[]): Promise<void> {
+  const draft = args.includes('--draft');
+  if (args.some(arg => arg !== '--draft')) fail('Usage: bun archive.ts [--draft]');
+  const tools = toolVersions();
+  const commit = draft ? 'draft' : pinnedCommit(ROOT);
+
+  // Work is kept per commit, so output from different code is never mixed.
+  const work = path.join(STATE_DIR, `work-${commit}`);
+  const tree = path.join(work, 'tree');
+  mkdirSync(tree, { recursive: true });
+  const startFile = path.join(work, 'started-at');
+  if (!existsSync(startFile)) writeFileSync(startFile, new Date().toISOString());
+  const startedAt = readFileSync(startFile, 'utf8');
+
+  const browser = await chromium.launch();
+  let instances: InstanceEntry[];
+  try {
+    await ensureLogin(browser);
+    instances = await scrapeAll(browser, tree);
+  } finally {
+    await browser.close();
+  }
+
+  const records = verifyTree(tree, instances);
+  const courses = instances.flatMap(i => i.accounts.flatMap(a => a.courses));
+  const counts = {
+    courses: courses.length,
+    projects: courses.reduce((sum, c) => sum + c.projects.length, 0),
+    submissions: records.length,
+    tests: records.reduce((sum, r) => sum + r.record.tests.length, 0),
+  };
+  const manifest = { commit, startedAt, finishedAt: new Date().toISOString(), tools, counts, instances };
+  writeFileSync(path.join(tree, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(path.join(tree, 'submissions.csv'), submissionsCsv(records));
+  console.log(`Verified: ${Object.entries(counts).map(([kind, n]) => `${n} ${kind}`).join(', ')}`);
+  if (draft) return console.log(`Draft only, not packed: ${tree}`);
+
+  if (pinnedCommit(ROOT) !== commit) fail('The commit changed during the run');
+  const name = `marmoset-archive-${new Date().toLocaleDateString('en-CA')}-${commit.slice(0, 7)}`;
+  const folder = path.join(work, name);
+  renameSync(tree, folder);
+  const output = path.join(DIST_DIR, `${name}.tar.zst`);
+  try {
+    pack(folder, output);
+  } catch (error) {
+    renameSync(folder, tree); // keep the scrape so that a rerun can continue
+    throw error;
+  }
+  rmSync(work, { recursive: true });
+  console.log(`Archive ready: ${output}`);
+}
+
+if (import.meta.main) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(`\nStopped: ${(error as Error).message}`);
+    process.exit(1);
+  });
 }

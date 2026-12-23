@@ -4,8 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
-  parseAccounts, parseCourseList, parseCoursePage, parseDate, parseDateAfter, parseInstances,
-  parseLoggedInUser, parseProjectPage, parseSubmissionPage, projectPath, safeName, storeUpload, submissionDir,
+  pack, parseAccounts, parseCourseList, parseCoursePage, parseDate, parseDateAfter, parseInstances, parseLoggedInUser,
+  parseProjectPage, parseSubmissionPage, pinnedCommit, projectPath, safeName, storeUpload, submissionDir,
   termDir, toCsv, verifyTree, type SubmissionRecord,
 } from './archive.ts';
 
@@ -212,5 +212,41 @@ describe('verification', () => {
     expect(() => verifyTree(tree, listing(1))).toThrow('belongs to');
     write({ ...record, tests: [] });
     expect(() => verifyTree(tree, listing(1))).toThrow('saved page');
+  });
+});
+
+describe('pinning and packing', () => {
+  test('requires a clean tree whose HEAD is pushed', () => {
+    const [remote, repo] = [tempDir(), tempDir()];
+    const git = (...args: string[]) => execFileSync('git', [
+      '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', '-C', repo, ...args,
+    ], { encoding: 'utf8', stdio: 'pipe' }).trim();
+    execFileSync('git', ['init', '--quiet', '--bare', '-b', 'main', remote]);
+    git('init', '--quiet', '-b', 'main');
+    git('remote', 'add', 'origin', remote);
+    writeFileSync(path.join(repo, 'a'), '1');
+    git('add', 'a');
+    git('commit', '-qm', 'one');
+    git('push', '-q', 'origin', 'main');
+    expect(pinnedCommit(repo)).toBe(git('rev-parse', 'HEAD'));
+
+    writeFileSync(path.join(repo, 'untracked'), '');
+    expect(() => pinnedCommit(repo)).toThrow('uncommitted');
+    rmSync(path.join(repo, 'untracked'));
+    writeFileSync(path.join(repo, 'a'), '2');
+    expect(() => pinnedCommit(repo)).toThrow('uncommitted');
+    git('commit', '-qam', 'two');
+    expect(() => pinnedCommit(repo)).toThrow('not the pushed tip');
+  });
+
+  test('a pack extracts to the same files with standard tools', () => {
+    const [source, out, extracted] = [path.join(tempDir(), 'archive'), tempDir(), tempDir()];
+    mkdirSync(path.join(source, 'b'), { recursive: true });
+    writeFileSync(path.join(source, 'b/code.c'), 'int main;');
+    const file = path.join(out, 'archive.tar.zst');
+    pack(source, file);
+    expect(existsSync(`${file}.partial`)).toBe(false);
+    execFileSync('tar', ['--zstd', '-xf', file, '-C', extracted]);
+    expect(readFileSync(path.join(extracted, 'archive/b/code.c'), 'utf8')).toBe('int main;');
   });
 });
