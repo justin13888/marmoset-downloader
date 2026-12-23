@@ -4,9 +4,23 @@
  *
  * Any surprise (unknown column, failed download, wrong count) stops the run.
  */
+import {
+  chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync,
+} from 'node:fs';
+import path from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { crc32 } from 'node:zlib';
 import * as cheerio from 'cheerio';
+import { chromium, type APIResponse, type Browser, type BrowserContext } from 'playwright';
+import * as yauzl from 'yauzl';
+
+// Zip entries carry local times; Marmoset runs in Waterloo.
+process.env.TZ = 'America/Toronto';
 
 const BASE_URL = 'https://marmoset.student.cs.uwaterloo.ca/';
+const ROOT = import.meta.dir;
+const STATE_DIR = path.join(ROOT, '.marmoset');
+const SESSION_FILE = path.join(STATE_DIR, 'session.json');
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -301,4 +315,323 @@ export function parseSubmissionPage(html: string, pageUrl: string): SubmissionPa
   }
   const testRun = squash($('p').toArray().map(p => $(p).text()).find(t => t.includes('submissionPk')) ?? '');
   return { attempt: Number(attempt), tests, buildError, testRun };
+}
+
+// ── File layout ──────────────────────────────────────────────────────────────
+
+/** Makes one path segment that is valid on Linux, macOS and Windows. */
+export function safeName(name: string): string {
+  const safe = name.replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '-').replace(/^[-.]+|[-.]+$/g, '');
+  return safe || fail(`Cannot make a folder name from "${name}"`);
+}
+
+const TERM_ORDER: Record<string, number> = { Winter: 1, Spring: 2, Fall: 3 };
+
+/** "Winter 2023" → "2023-1-winter", so terms sort chronologically. */
+export function termDir(term: string): string {
+  const [season, year] = term.split(' ') as [string, string];
+  return `${year}-${TERM_ORDER[season] ?? fail(`Unknown term "${term}"`)}-${season.toLowerCase()}`;
+}
+
+export function projectPath(course: CourseLink, account: { user: string; isGroup: boolean }, project: string): string {
+  const suffix = account.isGroup ? `+${safeName(account.user)}` : '';
+  return path.join(termDir(course.term), safeName(course.name) + suffix, safeName(project));
+}
+
+export function submissionDir(s: { attempt: number; submittedAt: string }): string {
+  return `${String(s.attempt).padStart(2, '0')}_${s.submittedAt.replace(':', '')}`;
+}
+
+const MAX_UNPACKED_BYTES = 1024 ** 3;
+
+async function unzipInto(zip: Buffer, dest: string): Promise<void> {
+  // yauzl itself rejects absolute paths, "..", encrypted entries and size mismatches.
+  const file = await yauzl.fromBufferPromise(zip, { lazyEntries: true });
+  const directories: [string, Date][] = [];
+  let total = 0;
+  for await (const entry of file.eachEntry()) {
+    const target = path.join(dest, entry.fileName);
+    const mode = entry.externalFileAttributes >>> 16;
+    const type = mode & 0o170000;
+    const modified = entry.getLastModDate();
+    if (entry.fileName.endsWith('/')) {
+      mkdirSync(target, { recursive: true });
+      directories.push([target, modified]);
+      continue;
+    }
+    if (type !== 0 && type !== 0o100000) fail(`"${entry.fileName}" is not a regular file`);
+    total += entry.uncompressedSize;
+    if (total > MAX_UNPACKED_BYTES) fail('Unpacked size is over 1 GiB');
+    const data = await buffer(await file.openReadStreamPromise(entry));
+    if (crc32(data) !== entry.crc32) fail(`"${entry.fileName}" is corrupt`);
+    mkdirSync(path.dirname(target), { recursive: true });
+    writeFileSync(target, data, { flag: 'wx' }); // refuses duplicate names
+    chmodSync(target, mode & 0o111 ? 0o755 : 0o644);
+    utimesSync(target, modified, modified);
+  }
+  for (const [dir, modified] of directories.reverse()) utimesSync(dir, modified, modified);
+}
+
+/** Unpacks an upload, or keeps it as one file if it is not a safe, valid zip. */
+export async function storeUpload(upload: Buffer, dest: string, fallbackName: string): Promise<boolean> {
+  mkdirSync(dest, { recursive: true });
+  try {
+    await unzipInto(upload, dest);
+    return true;
+  } catch (error) {
+    console.warn(`    Keeping upload as a single file: ${(error as Error).message}`);
+    rmSync(dest, { recursive: true });
+    mkdirSync(dest);
+    writeFileSync(path.join(dest, fallbackName), upload);
+    return false;
+  }
+}
+
+// ── Session and HTTP ─────────────────────────────────────────────────────────
+
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const LOGIN_TIMEOUT_MS = 10 * 60_000;
+const ATTEMPTS = 4;
+
+class SessionExpired extends Error {
+  constructor() { super('The Marmoset session expired. Run the same command again to log in and continue.'); }
+}
+
+/** True for a university sign-in page (redirect or auto-submitting SAML form). */
+function isSignIn(url: string, body: string): boolean {
+  return new URL(url).host !== new URL(BASE_URL).host || body.includes('SAMLRequest');
+}
+
+async function request(send: () => Promise<APIResponse>): Promise<{ url: string; type: string; body: Buffer }> {
+  for (let attempt = 1; ; attempt++) {
+    await sleep(750 + Math.random() * 500);
+    try {
+      const response = await send();
+      const body = await response.body();
+      const type = response.headers()['content-type'] ?? '';
+      if (type.includes('html') && isSignIn(response.url(), body.toString('latin1'))) throw new SessionExpired();
+      if (!response.ok()) fail(`HTTP ${response.status()} from ${response.url()}`);
+      return { url: response.url(), type, body };
+    } catch (error) {
+      if (error instanceof SessionExpired || attempt === ATTEMPTS) throw error;
+      const wait = 2 ** attempt;
+      console.warn(`    ${(error as Error).message.split('\n')[0]}; retrying in ${wait}s`);
+      await sleep(wait * 1000);
+    }
+  }
+}
+
+function decode(page: { type: string; body: Buffer }): string {
+  const charset = page.type.match(/charset=["']?([\w-]+)/i)?.[1] ?? 'utf-8';
+  return new TextDecoder(charset, { fatal: true }).decode(page.body);
+}
+
+async function getPage(context: BrowserContext, url: string) {
+  const page = await request(() => context.request.get(url, { timeout: 60_000 }));
+  if (!page.type.includes('html')) fail(`Expected a page but got ${page.type} from ${url}`);
+  return { url: page.url, body: page.body, html: decode(page) };
+}
+
+/** A context signed in to the university but not yet to any Marmoset account. */
+async function freshContext(browser: Browser): Promise<BrowserContext> {
+  const state = JSON.parse(readFileSync(SESSION_FILE, 'utf8'));
+  // JSESSIONID remembers the last chosen account, so every account starts without it.
+  state.cookies = state.cookies.filter((c: { name: string }) => c.name !== 'JSESSIONID');
+  return browser.newContext({ storageState: state });
+}
+
+async function ensureLogin(browser: Browser): Promise<void> {
+  if (existsSync(SESSION_FILE)) {
+    const context = await freshContext(browser);
+    try {
+      await getPage(context, BASE_URL);
+      return;
+    } catch (error) {
+      if (!(error instanceof SessionExpired)) throw error;
+    } finally {
+      await context.close();
+    }
+  }
+  console.log('Log in to Marmoset in the browser window. It closes by itself when you are done.');
+  const visible = await chromium.launch({ headless: false });
+  try {
+    const context = await visible.newContext();
+    const page = await context.newPage();
+    await page.goto(BASE_URL);
+    await page.waitForFunction(
+      host => location.host === host && document.title.includes('Submit Server'),
+      new URL(BASE_URL).host,
+      { timeout: LOGIN_TIMEOUT_MS, polling: 1000 },
+    );
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(SESSION_FILE, JSON.stringify(await context.storageState()), { mode: 0o600 });
+  } finally {
+    await visible.close();
+  }
+}
+
+// ── Scraping ─────────────────────────────────────────────────────────────────
+
+async function loginAs(context: BrowserContext, account: AccountForm) {
+  const landing = await request(() => context.request.post(account.action, { form: account.fields, timeout: 60_000 }));
+  const html = decode(landing);
+  if (parseLoggedInUser(html) !== account.user) fail(`Could not log in as ${account.user}`);
+  return { url: landing.url, html };
+}
+
+async function scrapeSubmission(
+  context: BrowserContext, link: SubmissionLink, dir: string,
+  identity: Pick<SubmissionRecord, 'instance' | 'account' | 'term' | 'course' | 'project'>,
+): Promise<void> {
+  const page = await getPage(context, link.pageUrl);
+  const parsed = parseSubmissionPage(page.html, link.pageUrl);
+  if (parsed.attempt !== link.attempt) fail(`Attempt number mismatch on ${link.pageUrl}`);
+  const upload = await request(() => context.request.get(link.downloadUrl, { timeout: 120_000 }));
+  if (upload.type.includes('html')) fail(`Got a page instead of a file from ${link.downloadUrl}`);
+
+  // Build in a temporary folder so an interrupted run never leaves a partial submission.
+  const partial = `${dir}.partial`;
+  rmSync(partial, { recursive: true, force: true });
+  mkdirSync(partial, { recursive: true });
+  const unpacked = await storeUpload(upload.body, path.join(partial, 'files'), `${safeName(identity.project)}.zip`);
+  const record: SubmissionRecord = {
+    ...identity,
+    submissionPk: link.pk,
+    attempt: link.attempt,
+    submittedAt: link.submittedAt,
+    scores: link.scores,
+    releaseTestedAt: link.releaseTestedAt,
+    unpacked,
+    zipSha256: new Bun.CryptoHasher('sha256').update(upload.body).digest('hex'),
+    testRun: parsed.testRun,
+    buildError: parsed.buildError,
+    tests: parsed.tests,
+  };
+  writeFileSync(path.join(partial, 'submission.html'), page.body);
+  writeFileSync(path.join(partial, 'submission.json'), `${JSON.stringify(record, null, 2)}\n`);
+  renameSync(partial, dir);
+}
+
+async function scrapeAccount(browser: Browser, instance: InstanceLink, account: AccountForm, tree: string) {
+  const context = await freshContext(browser);
+  try {
+    // The server session must see the selection page before it accepts a choice.
+    await getPage(context, instance.url);
+    const landing = await loginAs(context, account);
+    // Accounts with a single course land on the course itself instead of a list.
+    const courses = landing.url.includes('course.jsp')
+      ? [parseCoursePage(landing.html, landing.url).course]
+      : parseCourseList(landing.html, landing.url);
+
+    const entries: CourseEntry[] = [];
+    for (const course of courses) {
+      const projects: ProjectEntry[] = [];
+      const listing = parseCoursePage((await getPage(context, course.url)).html, course.url);
+      console.log(`  ${account.user}: ${course.name} (${course.term}), ${listing.projects.length} projects`);
+      for (const project of listing.projects) {
+        const relative = projectPath(course, account, project.name);
+        const page = await getPage(context, project.url);
+        if (parseLoggedInUser(page.html) !== account.user) fail(`Wrong account on ${project.url}`);
+        const { deadline, lateDeadline, submissions } = parseProjectPage(page.html, project.url);
+        console.log(`    ${project.name}: ${submissions.length} submissions`);
+        for (const link of submissions) {
+          const dir = path.join(tree, relative, submissionDir(link));
+          if (existsSync(dir)) continue;
+          await scrapeSubmission(context, link, dir, {
+            instance: instance.id, account: account.user, term: course.term, course: course.name, project: project.name,
+          });
+        }
+        projects.push({
+          pk: project.pk, name: project.name, title: project.title, path: relative,
+          deadline, lateDeadline, submissions: submissions.length,
+        });
+      }
+      entries.push({ pk: course.pk, name: course.name, term: course.term, projects });
+    }
+    return { user: account.user, displayName: account.displayName, courses: entries };
+  } finally {
+    await context.close();
+  }
+}
+
+async function scrapeAll(browser: Browser, tree: string): Promise<InstanceEntry[]> {
+  const context = await freshContext(browser);
+  const pages: { link: InstanceLink; html: string }[] = [];
+  try {
+    const root = await getPage(context, BASE_URL);
+    // The front page doubles as the account page for current-term courses.
+    pages.push({ link: { id: 'current', title: 'Current courses', url: BASE_URL }, html: root.html });
+    for (const link of parseInstances(root.html)) {
+      pages.push({ link, html: (await getPage(context, link.url)).html });
+    }
+  } finally {
+    await context.close();
+  }
+  const instances: InstanceEntry[] = [];
+  for (const { link, html } of pages) {
+    const accounts = parseAccounts(html, link.url);
+    console.log(`${link.title}: ${accounts.length} accounts`);
+    const entry: InstanceEntry = { ...link, accounts: [] };
+    for (const account of accounts) entry.accounts.push(await scrapeAccount(browser, link, account, tree));
+    instances.push(entry);
+  }
+  return instances;
+}
+
+// ── Verification ─────────────────────────────────────────────────────────────
+
+/** Checks the tree against the site's own listings and returns every record in order. */
+export function verifyTree(tree: string, instances: InstanceEntry[]) {
+  const records: { path: string; record: SubmissionRecord }[] = [];
+  const seen = new Set<string>();
+  for (const instance of instances) for (const account of instance.accounts) for (const course of account.courses) {
+    for (const project of course.projects) {
+      const key = project.path.toLowerCase();
+      if (seen.has(key)) fail(`Two projects share the folder ${project.path}`);
+      seen.add(key);
+      const dir = path.join(tree, project.path);
+      const found = existsSync(dir) ? readdirSync(dir).sort() : [];
+      if (found.length !== project.submissions) {
+        fail(`${project.path} has ${found.length} submissions, Marmoset lists ${project.submissions}`);
+      }
+      for (const name of found) {
+        const at = path.join(project.path, name);
+        const record: SubmissionRecord = JSON.parse(readFileSync(path.join(tree, at, 'submission.json'), 'utf8'));
+        const expected = [instance.id, account.user, course.term, course.name, project.name, name].join('|');
+        const actual = [record.instance, record.account, record.term, record.course, record.project,
+          submissionDir(record)].join('|');
+        if (actual !== expected) fail(`${at} belongs to ${actual}`);
+        const page = parseSubmissionPage(readFileSync(path.join(tree, at, 'submission.html'), 'utf8'), at);
+        if (page.tests.length !== record.tests.length) fail(`${at} does not match its saved page`);
+        if (!existsSync(path.join(tree, at, 'files'))) fail(`${at} has no files folder`);
+        records.push({ path: at, record });
+      }
+    }
+  }
+  const onDisk = new Bun.Glob('*/*/*/*/submission.json').scanSync({ cwd: tree });
+  const total = [...onDisk].length;
+  if (total !== records.length) fail(`${total} submissions on disk, but Marmoset lists ${records.length}`);
+  return records.sort((a, b) => (a.path < b.path ? -1 : 1));
+}
+
+export function toCsv(rows: (string | number)[][]): string {
+  const cell = (value: string | number) =>
+    /[",\r\n]/.test(String(value)) ? `"${String(value).replaceAll('"', '""')}"` : String(value);
+  return rows.map(row => `${row.map(cell).join(',')}\n`).join('');
+}
+
+function submissionsCsv(records: ReturnType<typeof verifyTree>): string {
+  const passed = (r: SubmissionRecord, type: string) => {
+    const tests = r.tests.filter(t => t.type === type);
+    return tests.length > 0 ? `${tests.filter(t => t.outcome === 'passed').length}/${tests.length}` : '';
+  };
+  return toCsv([
+    ['term', 'course', 'account', 'project', 'attempt', 'submitted_at', 'scores',
+      'public_passed', 'release_passed', 'secret_passed', 'instance', 'submission_pk', 'path'],
+    ...records.map(({ path: at, record: r }) => [
+      r.term, r.course, r.account, r.project, r.attempt, r.submittedAt,
+      Object.entries(r.scores).map(([kind, score]) => `${kind}: ${score}`).join('; '),
+      passed(r, 'public'), passed(r, 'release'), passed(r, 'secret'), r.instance, r.submissionPk, at,
+    ]),
+  ]);
 }

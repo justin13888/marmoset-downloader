@@ -1,13 +1,25 @@
-import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { afterAll, describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   parseAccounts, parseCourseList, parseCoursePage, parseDate, parseDateAfter, parseInstances,
-  parseLoggedInUser, parseProjectPage, parseSubmissionPage,
+  parseLoggedInUser, parseProjectPage, parseSubmissionPage, projectPath, safeName, storeUpload, submissionDir,
+  termDir, toCsv, verifyTree, type SubmissionRecord,
 } from './archive.ts';
 
 const HOST = 'https://marmoset.student.cs.uwaterloo.ca';
 const fixture = (name: string) => readFileSync(path.join(import.meta.dir, 'fixtures', `${name}.html`), 'utf8');
+
+const temp = mkdtempSync(path.join(tmpdir(), 'marmoset-test-'));
+afterAll(() => rmSync(temp, { recursive: true }));
+let counter = 0;
+const tempDir = () => {
+  const dir = path.join(temp, String(counter++));
+  mkdirSync(dir);
+  return dir;
+};
 
 describe('parsers', () => {
   test('front page lists every past instance and no current account', () => {
@@ -107,5 +119,98 @@ describe('parsers', () => {
     expect(parseDate('Fri, 01 Mar 2024 at 12:05 AM')).toBe('2024-03-01T00:05');
     expect(parseDate('Fri, 01 Mar 2024 at 12:05 PM')).toBe('2024-03-01T12:05');
     expect(() => parseDate('yesterday')).toThrow();
+  });
+});
+
+describe('layout', () => {
+  const course = { pk: 1, name: 'CS246_PROJECT', term: 'Fall 2023', url: '' };
+
+  test('names', () => {
+    expect(termDir('Spring 2025')).toBe('2025-2-spring');
+    expect(submissionDir({ attempt: 3, submittedAt: '2023-01-30T14:07' })).toBe('03_2023-01-30T1407');
+    expect(safeName('../a: b/c')).toBe('a-b-c');
+    expect(() => safeName('..')).toThrow();
+    expect(projectPath(course, { user: 'a1', isGroup: false }, 'a5')).toBe('2023-3-fall/CS246_PROJECT/a5');
+    expect(projectPath(course, { user: '-a1-b2-', isGroup: true }, 'a5')).toBe('2023-3-fall/CS246_PROJECT+a1-b2/a5');
+  });
+
+  test('CSV quoting', () => {
+    expect(toCsv([['a,b', 'say "hi"', 3]])).toBe('"a,b","say ""hi""",3\n');
+  });
+});
+
+describe('uploads', () => {
+  const python = (script: string) => {
+    const file = path.join(tempDir(), 'upload.zip');
+    execFileSync('python3', ['-I', '-c', `import sys, zipfile\nz = zipfile.ZipFile(sys.argv[1], 'w')\n${script}\nz.close()`, file]);
+    return readFileSync(file);
+  };
+  const keptWhole = async (upload: Buffer) => {
+    const dest = path.join(tempDir(), 'files');
+    expect(await storeUpload(upload, dest, 'a1.zip')).toBe(false);
+    expect(readFileSync(path.join(dest, 'a1.zip'))).toEqual(Buffer.from(upload));
+    expect(existsSync(path.join(dest, '..', 'evil'))).toBe(false);
+  };
+
+  test('unpacks files with their times and executable bit', async () => {
+    const zip = python(`
+i = zipfile.ZipInfo('src/run.sh', (2023, 1, 30, 14, 6, 8)); i.external_attr = 0o100755 << 16; z.writestr(i, 'echo hi')
+z.writestr('main.c', 'int main;')`);
+    const dest = path.join(tempDir(), 'files');
+    expect(await storeUpload(zip, dest, 'a1.zip')).toBe(true);
+    const script = statSync(path.join(dest, 'src/run.sh'));
+    expect(script.mode & 0o777).toBe(0o755);
+    expect(script.mtime.toISOString()).toBe('2023-01-30T19:06:08.000Z');
+    expect(readFileSync(path.join(dest, 'main.c'), 'utf8')).toBe('int main;');
+  });
+
+  test('keeps path traversal, symlinks and duplicates packed', async () => {
+    await keptWhole(python(`z.writestr('ok', 'x'); z.writestr('../evil', 'x')`));
+    await keptWhole(python(`i = zipfile.ZipInfo('link'); i.external_attr = 0o120777 << 16; z.writestr(i, '/etc/passwd')`));
+    await keptWhole(python(`import warnings; warnings.simplefilter('ignore'); z.writestr('a', '1'); z.writestr('a', '2')`));
+  });
+
+  test('keeps uploads that are not zips, or are corrupt', async () => {
+    await keptWhole(Buffer.from('int main;'));
+    const zip = python(`z.writestr('a', 'hello world')`);
+    zip[zip.indexOf('hello')] = 0x48;
+    await keptWhole(zip);
+  });
+});
+
+describe('verification', () => {
+  const setup = () => {
+    const tree = tempDir();
+    const record: SubmissionRecord = {
+      instance: 'w25-f25', account: 'a1student', term: 'Winter 2025', course: 'CS341', project: 'PQ2',
+      submissionPk: 240321, attempt: 2, submittedAt: '2025-03-28T22:07', scores: {}, releaseTestedAt: null, unpacked: true, zipSha256: '',
+      ...(({ tests, testRun, buildError }) => ({ tests, testRun, buildError }))(parseSubmissionPage(fixture('submission'), 'x')),
+    };
+    const at = '2025-1-winter/CS341/PQ2/02_2025-03-28T2207';
+    mkdirSync(path.join(tree, at, 'files'), { recursive: true });
+    const write = (r: SubmissionRecord) => writeFileSync(path.join(tree, at, 'submission.json'), JSON.stringify(r));
+    write(record);
+    writeFileSync(path.join(tree, at, 'submission.html'), fixture('submission'));
+    const listing = (submissions: number) => [{
+      id: 'w25-f25', title: '', url: '', accounts: [{
+        user: 'a1student', displayName: '', courses: [{
+          pk: 13, name: 'CS341', term: 'Winter 2025', projects: [{
+            pk: 268, name: 'PQ2', title: '', path: '2025-1-winter/CS341/PQ2', deadline: '', lateDeadline: null, submissions,
+          }],
+        }],
+      }],
+    }];
+    return { tree, record, write, listing };
+  };
+
+  test('accepts a complete tree and rejects missing, extra or foreign submissions', () => {
+    const { tree, record, write, listing } = setup();
+    expect(verifyTree(tree, listing(1))).toHaveLength(1);
+    expect(() => verifyTree(tree, listing(2))).toThrow('Marmoset lists 2');
+    expect(() => verifyTree(tree, [])).toThrow('Marmoset lists 0');
+    write({ ...record, account: 'someone' });
+    expect(() => verifyTree(tree, listing(1))).toThrow('belongs to');
+    write({ ...record, tests: [] });
+    expect(() => verifyTree(tree, listing(1))).toThrow('saved page');
   });
 });
