@@ -1,4 +1,4 @@
-import { checkbox, select } from '@inquirer/prompts';
+import { checkbox, input, select } from '@inquirer/prompts';
 import { ensureAuth, createSessionContext } from '../auth.js';
 import {
   discoverTermInstances,
@@ -10,6 +10,7 @@ import {
 import { downloadProject, DEFAULT_OUTPUT_DIR } from '../downloader.js';
 import { exportSummaryJson, exportSubmissionsCsv, exportTestResultsCsv } from '../exporter.js';
 import { progress } from '../progress.js';
+import type { BrowserContext } from 'playwright';
 import type { TermInstance, Course, Project, Submission, DownloadOptions } from '../types.js';
 
 export async function runInteractive(): Promise<void> {
@@ -19,6 +20,7 @@ export async function runInteractive(): Promise<void> {
   // ── Auth ──────────────────────────────────────────────────────────────────
   progress.section('Authentication');
   const context = await ensureAuth();
+  const authContexts = new Map<string, BrowserContext>();
 
   try {
     // ── Discover term instances ──────────────────────────────────────────────
@@ -56,16 +58,20 @@ export async function runInteractive(): Promise<void> {
       progress.counter(i + 1, selectedInstances.length, instance.name);
 
       const accounts = await discoverInstanceAccounts(context, instance);
+      progress.info(`Found ${accounts.length} directory(s): ${accounts.map(a => a.dirName).join(', ')}`);
+
       for (const account of accounts) {
+        progress.step(`  Directory: ${account.dirName} (${account.displayName})`);
         const subCtx = await createSessionContext();
-        try {
-          await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
-          const courses = await discoverCourses(subCtx, instance.url);
-          for (const course of courses) {
-            allCourses.push({ instance, course: { ...course, accountDir: account.dirName } });
-          }
-        } finally {
-          await subCtx.close();
+        const ctxKey = `${instance.url}:${account.dirName}`;
+        const landingUrl = await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
+        authContexts.set(ctxKey, subCtx);
+        const courses = await discoverCourses(subCtx, instance.url, landingUrl);
+        if (courses.length === 0) {
+          progress.warn(`    No courses found for directory ${account.dirName}`);
+        }
+        for (const course of courses) {
+          allCourses.push({ instance, course: { ...course, accountDir: account.dirName } });
         }
       }
     }
@@ -94,28 +100,49 @@ export async function runInteractive(): Promise<void> {
 
     // ── Discover projects ────────────────────────────────────────────────────
     progress.section('Discovering Projects');
-    const courseProjects: Array<{ course: Course; projects: Project[] }> = [];
+    const courseProjects: Array<{ instance: TermInstance; course: Course; projects: Project[] }> = [];
 
     for (let i = 0; i < selectedCoursePairs.length; i++) {
-      const { course } = selectedCoursePairs[i];
+      const { instance, course } = selectedCoursePairs[i];
       progress.counter(i + 1, selectedCoursePairs.length, course.name);
-      const projects = await discoverProjects(context, course);
-      courseProjects.push({ course, projects });
+      const ctxKey = `${instance.url}:${course.accountDir}`;
+      const authCtx = authContexts.get(ctxKey) ?? context;
+      const projects = await discoverProjects(authCtx, course);
+      courseProjects.push({ instance, course, projects });
     }
 
     const totalProjects = courseProjects.reduce((sum, cp) => sum + cp.projects.length, 0);
     progress.success(`Found ${totalProjects} project(s) across ${selectedCoursePairs.length} course(s)`);
 
     // ── Select projects ──────────────────────────────────────────────────────
-    const projectChoices = courseProjects.flatMap(({ course, projects }) =>
+    if (totalProjects === 0) {
+      progress.warn('No projects found in the selected courses.');
+      return;
+    }
+
+    const allProjectChoices = courseProjects.flatMap(({ instance, course, projects }) =>
       projects.map(p => ({
         name: `[${course.name}] ${p.name}${p.dueDate ? '  (due ' + p.dueDate + ')' : ''}`,
-        value: { course, project: p },
+        value: { instance, course, project: p },
         checked: true,
       })),
     );
 
-    const selectedProjectPairs = await checkbox<{ course: Course; project: Project }>({
+    const searchTerm = await input({
+      message: `Filter projects (${totalProjects} total — leave blank to show all):`,
+      default: '',
+    });
+
+    const projectChoices = searchTerm.trim()
+      ? allProjectChoices.filter(c => c.name.toLowerCase().includes(searchTerm.trim().toLowerCase()))
+      : allProjectChoices;
+
+    if (projectChoices.length === 0) {
+      progress.warn(`No projects match "${searchTerm.trim()}".`);
+      return;
+    }
+
+    const selectedProjectPairs = await checkbox<{ instance: TermInstance; course: Course; project: Project }>({
       message: 'Which projects do you want to scrape?',
       choices: projectChoices,
     });
@@ -144,10 +171,10 @@ export async function runInteractive(): Promise<void> {
     progress.section('Downloading Submissions');
 
     // Group selected pairs by course for cleaner progress output
-    const byCourse = new Map<string, { course: Course; projects: Project[] }>();
-    for (const { course, project } of selectedProjectPairs) {
+    const byCourse = new Map<string, { instance: TermInstance; course: Course; projects: Project[] }>();
+    for (const { instance, course, project } of selectedProjectPairs) {
       const key = `${course.accountDir}:${course.id}`;
-      if (!byCourse.has(key)) byCourse.set(key, { course, projects: [] });
+      if (!byCourse.has(key)) byCourse.set(key, { instance, course, projects: [] });
       byCourse.get(key)!.projects.push(project);
     }
 
@@ -160,9 +187,11 @@ export async function runInteractive(): Promise<void> {
     const courses = [...byCourse.values()];
 
     for (let ci = 0; ci < courses.length; ci++) {
-      const { course, projects } = courses[ci];
+      const { instance, course, projects } = courses[ci];
       progress.section(`Course ${ci + 1}/${courses.length}: ${course.name}`);
 
+      const ctxKey = `${instance.url}:${course.accountDir}`;
+      const authCtx = authContexts.get(ctxKey) ?? context;
       const courseData: { project: Project; submissions: Submission[] }[] = [];
 
       for (let pi = 0; pi < projects.length; pi++) {
@@ -170,7 +199,7 @@ export async function runInteractive(): Promise<void> {
         progress.step(`[${pi + 1}/${projects.length}] ${project.name}`);
 
         try {
-          const submissions = await downloadProject(context, course, project, opts);
+          const submissions = await downloadProject(authCtx, course, project, opts);
           totalSubmissions += submissions.length;
           courseData.push({ project, submissions });
         } catch (err) {
@@ -199,6 +228,9 @@ export async function runInteractive(): Promise<void> {
     console.log(`  Output:      ${outputDir}`);
     console.log(`  Elapsed:     ${progress.elapsed()}\n`);
   } finally {
+    for (const ctx of authContexts.values()) {
+      await ctx.close().catch(() => {});
+    }
     await context.browser()?.close();
   }
 }

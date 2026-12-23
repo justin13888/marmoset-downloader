@@ -20,7 +20,17 @@ export async function closeBrowser(): Promise<void> {
 
 export async function createSessionContext(): Promise<BrowserContext> {
   if (!_browser) throw new Error('No browser available. Call ensureAuth() first.');
-  return _browser.newContext({ storageState: AUTH_FILE });
+  const context = await _browser.newContext({ storageState: AUTH_FILE });
+  // Strip instance-level cookies (path like /marmoset-*) so this context must
+  // freshly authenticate via PerformLogin — prevents stale cookies from AUTH_FILE
+  // silently locking the context to a single account.
+  const cookies = await context.cookies();
+  const hasInstanceCookies = cookies.some(c => /^\/marmoset-/.test(c.path));
+  if (hasInstanceCookies) {
+    await context.clearCookies();
+    await context.addCookies(cookies.filter(c => !/^\/marmoset-/.test(c.path)));
+  }
+  return context;
 }
 
 export async function ensureAuth(): Promise<BrowserContext> {

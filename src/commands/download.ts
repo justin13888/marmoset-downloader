@@ -57,15 +57,18 @@ export async function runDownload(args: string[]): Promise<void> {
       progress.section(`Instance ${ti + 1}/${filteredInstances.length}: ${instance.name}`);
 
       const accounts = await discoverInstanceAccounts(context, instance);
-      progress.info(`${accounts.length} account(s) found`);
+      progress.info(`Found ${accounts.length} directory(s): ${accounts.map(a => a.dirName).join(', ')}`);
 
       for (const account of accounts) {
-        progress.step(`Account: ${account.displayName} (${account.dirName})`);
+        progress.step(`Directory: ${account.dirName} (${account.displayName})`);
 
         const subCtx = await createSessionContext();
         try {
-          await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
-          let courses = await discoverCourses(subCtx, instance.url);
+          const landingUrl = await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
+          let courses = await discoverCourses(subCtx, instance.url, landingUrl);
+          if (courses.length === 0) {
+            progress.warn(`No courses found for directory ${account.dirName}`);
+          }
           courses = courses.map(c => ({ ...c, accountDir: account.dirName }));
 
           if (parsed.courses && parsed.courses.length > 0) {

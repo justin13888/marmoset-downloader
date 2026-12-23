@@ -14,7 +14,7 @@
 import type { BrowserContext, Page } from 'playwright';
 import type { Course, InstanceAccount, Project, Submission, TestResult, TermInstance } from './types.js';
 import { throttledDelay, withRetry } from './throttle.js';
-import { MARMOSET_BASE } from './auth.js';
+import { MARMOSET_BASE, createSessionContext } from './auth.js';
 import { progress } from './progress.js';
 
 // ── Selector constants ───────────────────────────────────────────────────────
@@ -129,17 +129,20 @@ async function parseInstanceAccounts(page: Page): Promise<InstanceAccount[]> {
 }
 
 export async function discoverInstanceAccounts(
-  context: BrowserContext,
+  _context: BrowserContext,
   instance: TermInstance,
 ): Promise<InstanceAccount[]> {
-  const page = await context.newPage();
+  // Use a clean context (instance cookies stripped) so we always see the login
+  // page, even if AUTH_FILE had stale instance cookies from a previous session.
+  const cleanCtx = await createSessionContext();
+  const page = await cleanCtx.newPage();
   try {
     return await withRetry(async () => {
       await throttledDelay(1500, 500);
       await page.goto(instance.url, { waitUntil: 'networkidle', timeout: 20_000 });
       const form = page.locator(SEL.loginForm).first();
       if ((await form.count()) === 0) {
-        // Already authenticated — no login page shown
+        // No login page shown — single-account instance
         return [{ dirName: 'default', displayName: 'default' }];
       }
       const accounts = await parseInstanceAccounts(page);
@@ -147,6 +150,7 @@ export async function discoverInstanceAccounts(
     });
   } finally {
     await page.close();
+    await cleanCtx.close();
   }
 }
 
@@ -154,18 +158,26 @@ export async function authenticateAsAccount(
   context: BrowserContext,
   instance: TermInstance,
   accountIndex: number,
-): Promise<void> {
+): Promise<string> {
+  // Returns the landing URL after PerformLogin so callers can detect
+  // where Marmoset sent us (e.g. course.jsp for single-course group accounts).
   const page = await context.newPage();
   try {
-    await withRetry(async () => {
+    return await withRetry(async () => {
       await throttledDelay(1500, 500);
       await page.goto(instance.url, { waitUntil: 'networkidle', timeout: 20_000 });
       const forms = page.locator(SEL.loginForm);
-      if ((await forms.count()) === 0) return; // already authenticated
+      if ((await forms.count()) === 0) {
+        progress.info(`    Already authenticated, landing at: ${page.url()}`);
+        return page.url();
+      }
       const form = forms.nth(accountIndex);
       const submitBtn = form.locator(SEL.loginSubmit).first();
       await submitBtn.click();
       await page.waitForLoadState('networkidle', { timeout: 15_000 });
+      const landingUrl = page.url();
+      progress.info(`    Authenticated → ${landingUrl}`);
+      return landingUrl;
     });
   } finally {
     await page.close();
@@ -177,14 +189,36 @@ export async function authenticateAsAccount(
 export async function discoverCourses(
   context: BrowserContext,
   instanceUrl: string,
+  landingUrl: string,
 ): Promise<Course[]> {
   const page = await context.newPage();
   try {
     return await withRetry(async () => {
       await throttledDelay(1500, 500);
-      const listUrl = `${instanceUrl}view/index.jsp`;
-      await page.goto(listUrl, { waitUntil: 'networkidle', timeout: 20_000 });
-      return parseCourseList(page);
+
+      // If PerformLogin landed on a course page, we already have the course —
+      // navigate there directly. Otherwise fall back to view/index.jsp.
+      const targetUrl = landingUrl.includes('course.jsp')
+        ? landingUrl
+        : `${instanceUrl}view/index.jsp`;
+
+      progress.info(`    Course discovery → ${targetUrl}`);
+      await page.goto(targetUrl, { waitUntil: 'networkidle', timeout: 20_000 });
+      const finalUrl = page.url();
+
+      if (finalUrl.includes('course.jsp')) {
+        const courses = await parseCourseFromCoursePage(page);
+        progress.info(`    Found course page: ${courses.map(c => `${c.name} [coursePK=${c.id}]`).join(', ')}`);
+        return courses;
+      }
+
+      if (!finalUrl.includes('index.jsp')) {
+        throw new Error(`Unexpected URL after course discovery navigation: ${finalUrl}`);
+      }
+
+      const courses = await parseCourseList(page);
+      progress.info(`    Found ${courses.length} course(s): ${courses.map(c => `${c.name} [coursePK=${c.id}]`).join(', ')}`);
+      return courses;
     });
   } finally {
     await page.close();
@@ -216,6 +250,24 @@ async function parseCourseList(page: Page): Promise<Course[]> {
   }
 
   return courses;
+}
+
+async function parseCourseFromCoursePage(page: Page): Promise<Course[]> {
+  // We're already on the course page — the URL itself is the authoritative source
+  // for the course ID and URL. Extract name/term from the <h1> text content.
+  // Format: "CS246_PROJECT, Fall 2023: "
+  const url = page.url();
+  const id = extractParam(url, 'coursePK') ?? extractLastPathSegment(url);
+
+  const h1Text = ((await page.locator('h1').first().textContent()) ?? '').trim().replace(/\s+/g, ' ');
+  const commaIdx = h1Text.indexOf(',');
+  const name = commaIdx > -1 ? h1Text.slice(0, commaIdx).trim() : h1Text.replace(/:$/, '').trim();
+  const termRaw = commaIdx > -1 ? h1Text.slice(commaIdx + 1).trim() : '';
+  const term = termRaw.replace(/:?\s*$/, '').trim();
+
+  if (!id || !name) throw new Error(`Could not parse course info from page: ${url} (h1="${h1Text}")`);
+
+  return [{ id, name, term, url, accountDir: '' }];
 }
 
 // ── Project discovery ─────────────────────────────────────────────────────────

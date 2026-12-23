@@ -36,14 +36,18 @@ export async function runList(args: string[]): Promise<void> {
 
       try {
         const accounts = await discoverInstanceAccounts(context, instance);
+        progress.info(`Found ${accounts.length} directory(s): ${accounts.map(a => a.dirName).join(', ')}`);
 
         for (const account of accounts) {
-          console.log(`    Account: ${account.displayName} (${account.dirName})`);
+          console.log(`    Directory: ${account.dirName} (${account.displayName})`);
 
           const subCtx = await createSessionContext();
           try {
-            await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
-            const courses = await discoverCourses(subCtx, instance.url);
+            const landingUrl = await authenticateAsAccount(subCtx, instance, accounts.indexOf(account));
+            const courses = await discoverCourses(subCtx, instance.url, landingUrl);
+            if (courses.length === 0) {
+              progress.warn(`No courses found for directory ${account.dirName}`);
+            }
 
             if (courses.length === 0) {
               console.log('      (no courses)\n');
